@@ -77,6 +77,7 @@ def cmd_send(args: argparse.Namespace, db: Database, doorbells: DoorbellManager)
         message_id=result["message_id"],
         trust=result["trust"],
         sender_verified=verified,
+        db_path=str(db.db_path),
     )
     delivery = doorbells.ring(info, content)
     if delivery.ok:

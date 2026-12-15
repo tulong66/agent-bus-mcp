@@ -1031,11 +1031,14 @@ def test_tmux_wake_skips_approval_prompt(monkeypatch):
     monkeypatch.setattr(ag.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
     entry = {"tmux": {"socket": "/tmp/s", "pane": "%3"}, "state": "waiting for approval"}
     assert not ag.tmux_wake(entry).pushed and not calls
-    entry["state"] = "working"  # busy: the line just queues
+    entry["state"] = "working"  # busy: let PreInvocation/Stop hook deliver
+    busy_res = ag.tmux_wake(entry)
+    assert not busy_res.pushed and busy_res.method == "hook-pending" and not calls
+    entry["state"] = "idle"
     res = ag.tmux_wake(entry)
     assert res.pushed and res.method == "tmux" and len(calls) == 2
     assert calls[0][:4] == ["tmux", "-S", "/tmp/s", "send-keys"]
-    assert not ag.tmux_wake({"state": "working"}).pushed
+    assert not ag.tmux_wake({"state": "idle"}).pushed
 
 
 def test_procmap_records_herdr_env(tmp_path, monkeypatch):
@@ -1093,6 +1096,7 @@ def test_herdr_wake_and_antigravity_fallback(tmp_path, monkeypatch):
 
     # AntigravityDoorbell falls back cleanly to tmux when no herdr mapping is stored.
     tmux_calls = []
+    monkeypatch.setattr(tw, "WAKE_DEBOUNCE_DIR", tmp_path / "debounce")
     monkeypatch.setattr(tw.subprocess, "run", lambda cmd, **kw: tmux_calls.append(cmd))
     monkeypatch.setattr(procmap, "find_by_session", lambda sid: {"tmux": {"socket": "/tmp/s", "pane": "%1"}, "state": "idle"})
     bell_path = tmp_path / "agy.bell"
@@ -1101,6 +1105,72 @@ def test_herdr_wake_and_antigravity_fallback(tmp_path, monkeypatch):
         "hello",
     )
     assert r.pushed and r.method == "tmux" and len(tmux_calls) == 2
+
+
+def test_empty_wakeup_three_layer_guard(tmp_path, monkeypatch):
+    from agent_bus import procmap
+    from agent_bus.db import Database
+    from agent_bus.doorbells import herdr_wake as hw
+    from agent_bus.doorbells import tmux_wake as tw
+
+    db = Database(db_path=tmp_path / "bus.db")
+    db.register_agent("ops", framework="antigravity", doorbell_type="antigravity")
+    msg = db.send_message("architect", "ops", "hello", topic="bus-wake")
+    mid = msg["message_id"]
+
+    herdr_calls = []
+    rechecks = []
+    monkeypatch.setattr(tw, "WAKE_DEBOUNCE_DIR", tmp_path / "debounce")
+    monkeypatch.setattr(hw, "_herdr_bin", lambda: "/usr/local/bin/herdr")
+    monkeypatch.setattr(hw.subprocess, "run", lambda cmd, **kw: herdr_calls.append(cmd))
+    monkeypatch.setattr(
+        tw,
+        "_schedule_recheck",
+        lambda backend, info, delay=tw.RECHECK_DELAY_SECONDS: rechecks.append((backend, dict(info), delay)),
+    )
+
+    state_holder = {"state": "working"}
+    monkeypatch.setattr(
+        procmap,
+        "find_by_session",
+        lambda sid: {"herdr": {"pane": "w7:p8"}, "state": state_holder["state"]},
+    )
+
+    info = {
+        "agent_id": "ops",
+        "session_id": "sess-ops",
+        "message_id": mid,
+        "db_path": str(db.db_path),
+    }
+
+    # Layer 2: busy state skips immediate wake and schedules a 2s recheck.
+    r_busy = hw.ring_via_herdr(info)
+    assert r_busy is not None and not r_busy.pushed and r_busy.method == "hook-pending"
+    assert not herdr_calls and len(rechecks) == 1 and rechecks[0][0] == "herdr"
+
+    # Delayed recheck wakes when still unread and session transitioned to idle.
+    state_holder["state"] = "idle"
+    slept = []
+    r_recheck = tw.run_recheck(
+        {"backend": "herdr", **info, "delay": 2.0},
+        sleep_fn=lambda d: slept.append(d),
+    )
+    assert slept == [2.0]
+    assert r_recheck is not None and r_recheck.pushed and r_recheck.method == "herdr"
+    assert len(herdr_calls) == 1
+
+    # Layer 3: immediate second wake on same pane within 3s is debounced.
+    r_deb = hw.ring_via_herdr(info)
+    assert r_deb is not None and not r_deb.pushed and r_deb.method == "debounced"
+    assert len(herdr_calls) == 1
+
+    # Once debounce window expires, a read message is still skipped by Layer 1.
+    for f in (tmp_path / "debounce").glob("*.ts"):
+        f.unlink()
+    db.fetch_inbox("ops", mark_read=True)
+    r_read = hw.ring_via_herdr(info)
+    assert r_read is not None and not r_read.pushed and r_read.method == "already-read"
+    assert len(herdr_calls) == 1
 
 
 def test_resolve_endpoint_uses_live_procmap_for_resumed_session(tmp_path, monkeypatch):

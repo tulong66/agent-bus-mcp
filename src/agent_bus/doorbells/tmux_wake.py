@@ -2,30 +2,197 @@
 
 Shared by every harness whose interactive TUI accepts typed input (Antigravity,
 Codex). The pane is recorded by ``procmap`` when the harness hooks fire.
+
+Also hosts the shared 3-layer empty-wakeup guard used by both Herdr and tmux:
+1. Pre-wake unread verification against ``bus.db`` (skip if already read/acked).
+2. Busy-state skip (``working`` etc.) + detached 2s delayed recheck so active
+   turns let PreInvocation/Stop hooks deliver without queuing a duplicate prompt.
+3. Cross-process 3s per-pane debounce to coalesce burst messages.
 """
 
 from __future__ import annotations
 
+import argparse
+import json
+import os
 import re
+import sqlite3
 import subprocess
-from typing import Any, Callable, Dict
+import sys
+import time
+from pathlib import Path
+from typing import Any, Callable, Dict, Optional
 
 from .. import procmap
 from .base import DoorbellResult
 
 WAKE_TEXT = "[agent-bus] 你有新的跨 agent 消息，请调用 bus_inbox 查看并处理。"
-# Typing while a turn is running just queues the line (fine). The one state we
-# must not type into is an approval/permission prompt: it would answer it.
+# Approval/permission dialog: must never type into it.
 BLOCKED_STATES = re.compile(r"approv|permission|confirm|ask", re.I)
+# Active turn: PreInvocation/Stop hooks will inject the message; typing now
+# would queue a duplicate wakeup prompt that runs empty after the turn ends.
+BUSY_STATES = re.compile(r"work|busy|run|think|tool|exec|stream", re.I)
+
+DEBOUNCE_SECONDS = 3.0
+RECHECK_DELAY_SECONDS = 2.0
+WAKE_DEBOUNCE_DIR = Path.home() / ".agent-bus" / "doorbells" / ".wake-debounce"
+DEFAULT_DB_PATH = Path.home() / ".agent-bus" / "bus.db"
+
+
+def _pane_key(entry: Dict[str, Any], backend: str) -> Optional[str]:
+    if backend == "herdr":
+        herdr = entry.get("herdr") or {}
+        pane = str(herdr.get("pane") or "").strip()
+        if not pane:
+            return None
+        sess = str(herdr.get("session") or "").strip()
+        return f"herdr:{sess}:{pane}" if sess else f"herdr:{pane}"
+    tmux = entry.get("tmux") or {}
+    pane = str(tmux.get("pane") or "").strip()
+    if not pane:
+        return None
+    sock = str(tmux.get("socket") or "").strip()
+    return f"tmux:{sock}:{pane}" if sock else f"tmux:{pane}"
+
+
+def _debounce_path(pane_key: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", pane_key)
+    return WAKE_DEBOUNCE_DIR / f"{safe}.ts"
+
+
+def is_debounced(pane_key: str, now: Optional[float] = None) -> bool:
+    if DEBOUNCE_SECONDS <= 0:
+        return False
+    path = _debounce_path(pane_key)
+    if not path.is_file():
+        return False
+    cur = time.time() if now is None else now
+    try:
+        raw = path.read_text(encoding="utf-8").strip()
+        last = float(raw) if raw else path.stat().st_mtime
+    except (OSError, ValueError):
+        return False
+    return (cur - last) < DEBOUNCE_SECONDS
+
+
+def record_wake(pane_key: str, now: Optional[float] = None) -> None:
+    cur = time.time() if now is None else now
+    try:
+        WAKE_DEBOUNCE_DIR.mkdir(parents=True, exist_ok=True)
+        path = _debounce_path(pane_key)
+        tmp = path.with_suffix(".tmp")
+        tmp.write_text(f"{cur:.6f}\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def has_unread_message(agent_info: Dict[str, Any]) -> bool:
+    """Return False if bus.db confirms the target message/inbox is already read.
+
+    Fails open (returns True) if no DB path applies or bus.db cannot be queried,
+    so legitimate wakeups are never silently dropped.
+    """
+    explicit_db = agent_info.get("db_path")
+    message_id = str(agent_info.get("message_id") or "").strip()
+    agent_id = str(agent_info.get("agent_id") or "").strip()
+
+    if explicit_db:
+        db_path = Path(str(explicit_db))
+    elif message_id:
+        db_path = DEFAULT_DB_PATH
+    else:
+        return True
+
+    if not db_path.is_file():
+        return True
+
+    now = time.time()
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+    except sqlite3.DatabaseError:
+        return True
+
+    try:
+        if message_id:
+            row = conn.execute(
+                "SELECT status, read_at, acked_at, expires_at FROM messages WHERE message_id = ?",
+                (message_id,),
+            ).fetchone()
+            if row is not None:
+                status, read_at, acked_at, expires_at = row
+                if read_at is not None or acked_at is not None:
+                    return False
+                if status in ("read", "acked", "expired"):
+                    return False
+                if expires_at is not None and float(expires_at) <= now:
+                    return False
+                return True
+        if agent_id:
+            row = conn.execute(
+                """
+                SELECT COUNT(*) FROM messages
+                WHERE to_agent = ?
+                  AND read_at IS NULL AND acked_at IS NULL
+                  AND status NOT IN ('read', 'acked', 'expired')
+                  AND (expires_at IS NULL OR expires_at > ?)
+                """,
+                (agent_id, now),
+            ).fetchone()
+            return bool(row and int(row[0]) > 0)
+        return True
+    except sqlite3.DatabaseError:
+        return True
+    finally:
+        conn.close()
+
+
+def _schedule_recheck(
+    backend: str,
+    agent_info: Dict[str, Any],
+    delay: float = RECHECK_DELAY_SECONDS,
+) -> None:
+    """Spawn a detached short-lived process to recheck after ``delay`` seconds."""
+    session_id = str(agent_info.get("session_id") or "").strip()
+    if not session_id:
+        return
+    payload = {
+        "backend": backend,
+        "session_id": session_id,
+        "agent_id": str(agent_info.get("agent_id") or ""),
+        "message_id": str(agent_info.get("message_id") or ""),
+        "db_path": str(agent_info.get("db_path") or DEFAULT_DB_PATH),
+        "delay": float(delay),
+    }
+    env = dict(os.environ)
+    src_root = str(Path(__file__).resolve().parents[2])
+    existing_pp = env.get("PYTHONPATH", "")
+    if src_root not in existing_pp.split(os.pathsep):
+        env["PYTHONPATH"] = f"{src_root}{os.pathsep}{existing_pp}" if existing_pp else src_root
+    try:
+        subprocess.Popen(
+            [sys.executable, "-m", "agent_bus.doorbells.tmux_wake", "--recheck", json.dumps(payload)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+            env=env,
+        )
+    except OSError:
+        pass
 
 
 def tmux_wake(entry: Dict[str, Any]) -> DoorbellResult:
     tmux = entry.get("tmux") or {}
     if not tmux.get("pane"):
         return DoorbellResult(ok=True, pushed=False, method="file")
-    if BLOCKED_STATES.search(str(entry.get("state") or "")):
+    state = str(entry.get("state") or "")
+    if BLOCKED_STATES.search(state):
         # The hook still delivers it at the next invocation.
         return DoorbellResult(ok=True, pushed=False, method="file")
+    if BUSY_STATES.search(state):
+        return DoorbellResult(ok=True, pushed=False, method="hook-pending")
     base = ["tmux"] + (["-S", tmux["socket"]] if tmux.get("socket") else [])
     try:
         for tail in (
@@ -41,16 +208,86 @@ def tmux_wake(entry: Dict[str, Any]) -> DoorbellResult:
 def wake_mapped_session(
     agent_info: Dict[str, Any],
     wake_fn: Callable[[Dict[str, Any]], DoorbellResult],
+    *,
+    backend: str = "tmux",
+    allow_recheck: bool = True,
 ) -> DoorbellResult | None:
-    """Look up live session mapping and invoke ``wake_fn`` if found."""
+    """Look up live session mapping, apply 3-layer guard, and invoke ``wake_fn``."""
     session_id = agent_info.get("session_id")
     entry = procmap.find_by_session(str(session_id)) if session_id else None
     if not entry:
         return None
+    pane_key = _pane_key(entry, backend)
+    if not pane_key:
+        return None
+
+    # Layer 1: skip if the message/inbox was already consumed by a hook.
+    if not has_unread_message(agent_info):
+        return DoorbellResult(ok=True, pushed=False, method="already-read")
+
+    state = str(entry.get("state") or "")
+    if BLOCKED_STATES.search(state):
+        return None
+
+    # Layer 2: skip immediate push while busy; schedule a 2s delayed recheck.
+    if BUSY_STATES.search(state):
+        if allow_recheck:
+            _schedule_recheck(backend, agent_info)
+        return DoorbellResult(ok=True, pushed=False, method="hook-pending")
+
+    # Layer 3: coalesce bursts within 3s per pane.
+    if is_debounced(pane_key):
+        return DoorbellResult(ok=True, pushed=False, method="debounced")
+
     woken = wake_fn(entry)
+    if woken.pushed:
+        record_wake(pane_key)
     return woken if (woken.pushed or woken.error) else None
 
 
 def ring_via_tmux(agent_info: Dict[str, Any]) -> DoorbellResult | None:
     """Wake the agent's pane if known; None when there is nothing to report."""
-    return wake_mapped_session(agent_info, tmux_wake)
+    return wake_mapped_session(agent_info, tmux_wake, backend="tmux")
+
+
+def run_recheck(
+    payload: Dict[str, Any],
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> DoorbellResult | None:
+    """Delayed recheck entrypoint: wake only if still unread and now idle."""
+    delay = float(payload.get("delay") or 0.0)
+    if delay > 0:
+        sleep_fn(delay)
+
+    backend = str(payload.get("backend") or "tmux")
+    if backend == "herdr":
+        from .herdr_wake import herdr_wake
+
+        wake_fn = herdr_wake
+    else:
+        wake_fn = tmux_wake
+
+    agent_info = {
+        "session_id": payload.get("session_id"),
+        "agent_id": payload.get("agent_id"),
+        "message_id": payload.get("message_id"),
+        "db_path": payload.get("db_path"),
+    }
+    return wake_mapped_session(agent_info, wake_fn, backend=backend, allow_recheck=False)
+
+
+def _cli_main() -> int:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--recheck", required=True)
+    args = parser.parse_args()
+    try:
+        payload = json.loads(args.recheck)
+    except json.JSONDecodeError:
+        return 1
+    run_recheck(payload)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_cli_main())

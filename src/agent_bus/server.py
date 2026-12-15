@@ -43,8 +43,17 @@ from agent_bus.platform_info import capabilities  # noqa: E402
 from agent_bus.security import load_token, save_token  # noqa: E402
 
 
+_LAST_DUMP_AT = 0.0
+_DUMP_INTERVAL_SEC = 30.0
+
+
 def _dump_state(state: Dict[str, Any]) -> None:
-    """Keep the latest Codex snapshot for debugging (like the Antigravity payload dump)."""
+    """Keep a throttled Codex snapshot for debugging without hammering disk every second."""
+    global _LAST_DUMP_AT
+    now = time.monotonic()
+    if now - _LAST_DUMP_AT < _DUMP_INTERVAL_SEC and os.environ.get("AGENT_BUS_DEBUG_STATUSLINE") != "1":
+        return
+    _LAST_DUMP_AT = now
     try:
         path = Path.home() / ".agent-bus" / "last-statusline-codex.json"
         path.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
@@ -490,12 +499,40 @@ class MCPServer:
 
     def statusline_tree(self, state: Dict[str, Any]) -> Dict[str, Any]:
         """Codex footer: role plus the usage/model info Codex puts in its snapshot."""
-        session_id = (state.get("thread") or {}).get("id")
-        agent_id = self.db.get_claim(session_id) if session_id else None
-        if agent_id:
-            role = self.db.get_role(agent_id) or {}
-            return codex_statusline.build(state, "%s %s" % (role.get("icon") or "👤", agent_id), True)
-        return codex_statusline.build(state, "⚠ 未设身份", False)
+        thread = state.get("thread") or {}
+        session_id = thread.get("id")
+        run_state = (thread.get("agent") or {}).get("state")
+        if session_id and run_state:
+            mapped_state = "waiting_approval" if run_state == "waiting" else str(run_state)
+            last_map = getattr(self, "_codex_procmap_state", None)
+            if last_map is None:
+                last_map = {}
+                self._codex_procmap_state = last_map
+            if last_map.get(session_id) != mapped_state:
+                if procmap.update_state(str(session_id), mapped_state):
+                    last_map[session_id] = mapped_state
+        now = time.monotonic()
+        cache = getattr(self, "_statusline_id_cache", None)
+        if cache is None:
+            cache = {}
+            self._statusline_id_cache = cache
+        cached = cache.get(session_id) if session_id else None
+        if cached and now - cached[0] < 5.0:
+            return codex_statusline.build(state, cached[1], cached[2])
+        try:
+            agent_id = self.db.get_claim(session_id) if session_id else None
+            if agent_id:
+                role = self.db.get_role(agent_id) or {}
+                label, ok = "%s %s" % (role.get("icon") or "👤", agent_id), True
+            else:
+                label, ok = "⚠ 未设身份", False
+            if session_id:
+                cache[session_id] = (now, label, ok)
+            return codex_statusline.build(state, label, ok)
+        except Exception:
+            if cached:
+                return codex_statusline.build(state, cached[1], cached[2])
+            return codex_statusline.build(state, "⚠ 未设身份", False)
 
     # ---------------------------------------------------------------- tools
     @staticmethod
@@ -600,6 +637,7 @@ class MCPServer:
             message_id=result["message_id"],
             trust=result["trust"],
             sender_verified=verified,
+            db_path=str(self.db.db_path),
         )
 
         delivery = self.doorbells.ring(info, content)

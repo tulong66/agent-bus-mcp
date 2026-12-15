@@ -110,6 +110,28 @@ def find_by_session(session_id: str) -> Optional[dict]:
     return None
 
 
+def update_state(session_id: str, state: str) -> bool:
+    """Update only the ``state`` field of an existing live session mapping."""
+    if not session_id or not state:
+        return False
+    for f in PIDS_DIR.glob("*.json"):
+        try:
+            data = json.loads(f.read_text())
+            info = _proc_info(int(f.stem))
+        except (OSError, ValueError):
+            continue
+        if info and data.get("session_id") == session_id and data.get("start") == info[1]:
+            if data.get("state") == state:
+                return True
+            data["state"] = state
+            try:
+                f.write_text(json.dumps(data))
+                return True
+            except OSError:
+                return False
+    return False
+
+
 def lookup(names: Sequence[str] = ("agy",)) -> Optional[str]:
     pid = harness_pid(names)
     info = _proc_info(pid) if pid else None

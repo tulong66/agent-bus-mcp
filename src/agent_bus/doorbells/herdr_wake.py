@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional
 
 from .base import DoorbellResult
-from .tmux_wake import BLOCKED_STATES, WAKE_TEXT, wake_mapped_session
+from .tmux_wake import BLOCKED_STATES, BUSY_STATES, WAKE_TEXT, wake_mapped_session
 
 
 def _herdr_bin() -> Optional[str]:
@@ -25,9 +25,13 @@ def herdr_wake(entry: Dict[str, Any]) -> DoorbellResult:
     pane = str(herdr.get("pane") or "").strip()
     if not pane:
         return DoorbellResult(ok=True, pushed=False, method="file")
-    if BLOCKED_STATES.search(str(entry.get("state") or "")):
+    state = str(entry.get("state") or "")
+    if BLOCKED_STATES.search(state):
         # Approval/permission dialog active: hook delivers at next turn.
         return DoorbellResult(ok=True, pushed=False, method="file")
+    if BUSY_STATES.search(state):
+        # Active turn: PreInvocation/Stop hook delivers without queuing a duplicate prompt.
+        return DoorbellResult(ok=True, pushed=False, method="hook-pending")
 
     exe = _herdr_bin()
     if not exe:
@@ -66,4 +70,4 @@ def herdr_wake(entry: Dict[str, Any]) -> DoorbellResult:
 
 def ring_via_herdr(agent_info: Dict[str, Any]) -> DoorbellResult | None:
     """Wake the agent's Herdr pane if known; None when there is nothing to report."""
-    return wake_mapped_session(agent_info, herdr_wake)
+    return wake_mapped_session(agent_info, herdr_wake, backend="herdr")

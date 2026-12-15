@@ -8,9 +8,10 @@ branch is not part of the snapshot, so it is read from the workspace here.
 from __future__ import annotations
 
 import subprocess
+import threading
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 _STATE_LABEL = {
     "working": "⚙ 执行中",
@@ -26,20 +27,19 @@ _APPROVAL_LABEL = {
     "never": "不确认",
 }
 _BRANCH_CACHE: Dict[str, Any] = {}
+_BRANCH_INFLIGHT: Set[str] = set()
+_BRANCH_LOCK = threading.Lock()
+_BRANCH_TTL = 10.0
 # thread id -> (cache_read, input, recent_rate): the footer is polled every second,
 # so the delta between two different readings is the "recent" cache hit rate.
 _CACHE_SEEN: Dict[str, Any] = {}
 
 
-def _git_branch(cwd: str) -> str:
-    """'branch' or 'branch ●' when dirty; cached for a few seconds (polled every 1s)."""
-    hit = _BRANCH_CACHE.get(cwd)
-    if hit and time.time() - hit[0] < 5:
-        return hit[1]
+def _refresh_git_branch(cwd: str) -> None:
     text = ""
     try:
         run = lambda *a: subprocess.run(  # noqa: E731
-            ["git", "-C", cwd, *a], capture_output=True, text=True, timeout=0.6
+            ["git", "-C", cwd, *a], capture_output=True, text=True, timeout=0.5
         )
         branch = run("branch", "--show-current")
         if branch.returncode == 0 and branch.stdout.strip():
@@ -48,8 +48,25 @@ def _git_branch(cwd: str) -> str:
                 text += " ●"
     except (OSError, subprocess.SubprocessError):
         pass
-    _BRANCH_CACHE[cwd] = (time.time(), text)
-    return text
+    with _BRANCH_LOCK:
+        _BRANCH_CACHE[cwd] = (time.monotonic(), text)
+        _BRANCH_INFLIGHT.discard(cwd)
+
+
+def _git_branch(cwd: str) -> str:
+    """'branch' or 'branch ●' when dirty; non-blocking refresh so statusline never times out."""
+    now = time.monotonic()
+    with _BRANCH_LOCK:
+        hit = _BRANCH_CACHE.get(cwd)
+        if hit and now - hit[0] < _BRANCH_TTL:
+            return hit[1]
+        cached = hit[1] if hit else ""
+        if cwd not in _BRANCH_INFLIGHT:
+            _BRANCH_INFLIGHT.add(cwd)
+            threading.Thread(
+                target=_refresh_git_branch, args=(cwd,), daemon=True, name="agent-bus-git"
+            ).start()
+    return cached
 
 
 def _tokens(n: Optional[float]) -> str:
