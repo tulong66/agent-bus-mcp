@@ -261,6 +261,16 @@ def run_recheck(
         sleep_fn(delay)
 
     backend = str(payload.get("backend") or "tmux")
+    agent_info = {
+        "session_id": payload.get("session_id"),
+        "agent_id": payload.get("agent_id"),
+        "message_id": payload.get("message_id"),
+        "db_path": payload.get("db_path"),
+    }
+    if backend == "codex":
+        from .codex import codex_queue_wake
+
+        return codex_queue_wake(agent_info, allow_recheck=False)
     if backend == "herdr":
         from .herdr_wake import herdr_wake
 
@@ -268,12 +278,6 @@ def run_recheck(
     else:
         wake_fn = tmux_wake
 
-    agent_info = {
-        "session_id": payload.get("session_id"),
-        "agent_id": payload.get("agent_id"),
-        "message_id": payload.get("message_id"),
-        "db_path": payload.get("db_path"),
-    }
     return wake_mapped_session(agent_info, wake_fn, backend=backend, allow_recheck=False)
 
 

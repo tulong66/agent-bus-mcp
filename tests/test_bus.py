@@ -1262,14 +1262,90 @@ def test_resolve_endpoint_reaches_idle_live_session(tmp_path):
 
 def test_codex_doorbell_uses_codex_queue(monkeypatch, tmp_path):
     from agent_bus.doorbells import codex as cx
+    from agent_bus.doorbells import tmux_wake as tw
 
     calls = []
+    monkeypatch.setattr(tw, "WAKE_DEBOUNCE_DIR", tmp_path / "debounce")
+    monkeypatch.setattr(cx.procmap, "find_by_session", lambda sid: None)
     monkeypatch.setattr(cx.shutil, "which", lambda n: "/bin/codex")
     monkeypatch.setattr(cx.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
     monkeypatch.setattr(cx.FileTouchDoorbell, "ring", lambda self, a, m: cx.DoorbellResult(ok=True, pushed=False, method="file"))
     res = cx.CodexDoorbell().ring({"agent_id": "reviewer", "session_id": "thr-1"}, "hi")
     assert res.pushed and res.method == "codex-queue"
     assert calls[0][:5] == ["/bin/codex", "queue", "--resume", "--thread", "thr-1"]
+
+
+def test_resolve_endpoint_keeps_stale_codex_session_id(tmp_path, monkeypatch):
+    import subprocess
+    import sys
+
+    from agent_bus import procmap
+    from agent_bus.db import Database
+
+    db = Database(db_path=str(tmp_path / "bus.db"))
+    dead = subprocess.Popen([sys.executable, "-c", "pass"])
+    dead.wait()
+    db.register_agent("prof", framework="codex", doorbell_type="codex")
+    db.register_session("codex-thr-1", "prof", "codex", pid=dead.pid)
+    with db.get_connection() as conn:
+        conn.execute(
+            "UPDATE sessions SET last_seen=last_seen-100000 WHERE session_id='codex-thr-1'"
+        )
+    monkeypatch.setattr(procmap, "find_by_session", lambda sid: None)
+    ep = db.resolve_endpoint("prof")
+    assert ep is not None and ep["session_id"] == "codex-thr-1"
+
+
+def test_codex_doorbell_3_layer_guard(monkeypatch, tmp_path):
+    from agent_bus.db import Database
+    from agent_bus.doorbells import codex as cx
+    from agent_bus.doorbells import tmux_wake as tw
+
+    db_path = tmp_path / "bus.db"
+    db = Database(db_path=str(db_path))
+    db.register_agent("prof", framework="codex", doorbell_type="codex")
+    sent = db.send_message(from_agent="researcher", to_agent="prof", content="hello")
+
+    calls = []
+    rechecks = []
+    state_holder = {"state": "working"}
+    monkeypatch.setattr(tw, "WAKE_DEBOUNCE_DIR", tmp_path / "debounce")
+    monkeypatch.setattr(cx, "_schedule_recheck", lambda backend, info, delay=2.0: rechecks.append((backend, info)))
+    monkeypatch.setattr(cx.procmap, "find_by_session", lambda sid: {"session_id": sid, "state": state_holder["state"]})
+    monkeypatch.setattr(cx.shutil, "which", lambda n: "/bin/codex")
+    monkeypatch.setattr(cx.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    monkeypatch.setattr(cx.FileTouchDoorbell, "ring", lambda self, a, m: cx.DoorbellResult(ok=True, pushed=False, method="file"))
+
+    info = {
+        "agent_id": "prof",
+        "session_id": "codex-thr-2",
+        "message_id": sent["message_id"],
+        "db_path": str(db_path),
+    }
+
+    # Layer 2: busy Codex skips immediate queue and schedules a codex recheck.
+    r_busy = cx.CodexDoorbell().ring(info, "hello")
+    assert not r_busy.pushed and r_busy.method == "hook-pending"
+    assert len(calls) == 0 and len(rechecks) == 1 and rechecks[0][0] == "codex"
+
+    # Delayed recheck wakes once Codex transitions to ready while still unread.
+    state_holder["state"] = "ready"
+    r_recheck = tw.run_recheck({"backend": "codex", **info, "delay": 0.0})
+    assert r_recheck is not None and r_recheck.pushed and r_recheck.method == "codex-queue"
+    assert len(calls) == 1
+
+    # Layer 3: second immediate wake within 3s is debounced.
+    r_deb = cx.CodexDoorbell().ring(info, "hello")
+    assert not r_deb.pushed and r_deb.method == "debounced"
+    assert len(calls) == 1
+
+    # Layer 1: after message is read and debounce cleared, wake is skipped.
+    for f in (tmp_path / "debounce").glob("*.ts"):
+        f.unlink()
+    db.fetch_inbox("prof", mark_read=True)
+    r_read = cx.CodexDoorbell().ring(info, "hello")
+    assert not r_read.pushed and r_read.method == "already-read"
+    assert len(calls) == 1
 
 
 def test_toml_ensure_is_idempotent_and_keeps_existing_keys():

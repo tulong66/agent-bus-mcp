@@ -13,25 +13,64 @@ import shutil
 import subprocess
 from typing import Any, Dict
 
+from .. import procmap
 from .base import DoorbellResult
 from .file_touch import FileTouchDoorbell
-from .tmux_wake import WAKE_TEXT
+from .tmux_wake import (
+    BLOCKED_STATES,
+    BUSY_STATES,
+    WAKE_TEXT,
+    _schedule_recheck,
+    has_unread_message,
+    is_debounced,
+    record_wake,
+)
+
+
+def codex_queue_wake(
+    agent_info: Dict[str, Any], *, allow_recheck: bool = True
+) -> DoorbellResult:
+    """Apply the 3-layer empty-wakeup guard and wake a Codex thread via ``codex queue``."""
+    session_id = str(agent_info.get("session_id") or "").strip()
+    exe = shutil.which("codex")
+    if not (session_id and exe):
+        return DoorbellResult(ok=True, pushed=False, method="file")
+
+    # Layer 1: skip if the message/inbox was already consumed by a hook.
+    if not has_unread_message(agent_info):
+        return DoorbellResult(ok=True, pushed=False, method="already-read")
+
+    # Layer 2: check live procmap state (if present) so busy/approval turns do not get duplicate queues.
+    entry = procmap.find_by_session(session_id)
+    state = str((entry or {}).get("state") or "")
+    if BLOCKED_STATES.search(state):
+        return DoorbellResult(ok=True, pushed=False, method="file")
+    if BUSY_STATES.search(state):
+        if allow_recheck:
+            _schedule_recheck("codex", agent_info)
+        return DoorbellResult(ok=True, pushed=False, method="hook-pending")
+
+    # Layer 3: coalesce bursts within 3s per thread.
+    pane_key = f"codex:{session_id}"
+    if is_debounced(pane_key):
+        return DoorbellResult(ok=True, pushed=False, method="debounced")
+
+    try:
+        subprocess.run(
+            [exe, "queue", "--resume", "--thread", session_id, "--message", WAKE_TEXT],
+            check=True,
+            capture_output=True,
+            timeout=15,
+        )
+        record_wake(pane_key)
+        return DoorbellResult(ok=True, pushed=True, method="codex-queue")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return DoorbellResult(ok=True, pushed=False, method="file", error="codex queue failed: %s" % exc)
 
 
 class CodexDoorbell(FileTouchDoorbell):
     def ring(self, agent_info: Dict[str, Any], message_content: str) -> DoorbellResult:
         base = super().ring(agent_info, message_content)
-        session_id = agent_info.get("session_id")
-        exe = shutil.which("codex")
-        if not (base.ok and session_id and exe):
+        if not base.ok:
             return DoorbellResult(ok=base.ok, pushed=False, method="file", error=base.error)
-        try:
-            subprocess.run(
-                [exe, "queue", "--resume", "--thread", str(session_id), "--message", WAKE_TEXT],
-                check=True,
-                capture_output=True,
-                timeout=15,
-            )
-            return DoorbellResult(ok=True, pushed=True, method="codex-queue")
-        except (OSError, subprocess.SubprocessError) as exc:
-            return DoorbellResult(ok=True, pushed=False, method="file", error="codex queue failed: %s" % exc)
+        return codex_queue_wake(agent_info, allow_recheck=True)

@@ -645,6 +645,16 @@ class Database:
                     "status": "procmap-live",
                 }
 
+        # Codex sessions are resumable by thread id via `codex queue --resume`
+        # even when idle past TTL and before the first hook/procmap write.
+        for session in sessions:
+            sid = str(session.get("session_id") or "")
+            if sid and (
+                session.get("harness") == "codex"
+                or session.get("doorbell_type") == "codex"
+            ):
+                return session
+
         if agent:
             return {
                 "session_id": None,
