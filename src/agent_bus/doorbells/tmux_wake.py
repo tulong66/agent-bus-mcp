@@ -24,9 +24,68 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from .. import procmap
+from ..security import fence_peer_message
 from .base import DoorbellResult
 
 WAKE_TEXT = "[agent-bus] 你有新的跨 agent 消息，请调用 bus_inbox 查看并处理。"
+MAX_WAKE_CHARS_SINGLELINE = 1500
+MAX_WAKE_CHARS_MULTILINE = 3000
+
+
+def format_wake_text(
+    agent_info: Optional[Dict[str, Any]] = None,
+    message_content: str = "",
+    *,
+    multiline: bool = False,
+    max_chars: Optional[int] = None,
+) -> str:
+    """Format a human-visible wakeup prompt carrying the peer message body.
+
+    Falls back to ``WAKE_TEXT`` when ``message_content`` is empty so legacy
+    callers and tests keep identical behavior.
+    """
+    raw = str(message_content or "").strip()
+    if not raw:
+        return WAKE_TEXT
+
+    info = agent_info or {}
+    from_agent = str(info.get("from_agent") or "agent-bus")
+    to_agent = str(info.get("agent_id") or "agent")
+    topic = str(info.get("topic") or "general")
+    trust = str(info.get("trust") or "unverified")
+    verified = bool(info.get("sender_verified"))
+    message_id = str(info.get("message_id") or "")
+
+    limit = max_chars if max_chars is not None else (
+        MAX_WAKE_CHARS_MULTILINE if multiline else MAX_WAKE_CHARS_SINGLELINE
+    )
+    truncated = len(raw) > limit
+    body = raw[:limit].rstrip()
+    if truncated:
+        body += " ...[已截断，完整内容请调用 bus_inbox 查看]"
+
+    if multiline:
+        fenced = fence_peer_message(
+            from_agent=from_agent,
+            to_agent=to_agent,
+            topic=topic,
+            trust=trust,
+            verified=verified,
+            message_id=message_id,
+            content=body,
+        )
+        return fenced + "\n请调用 bus_inbox 标记已读并处理。"
+
+    # Single-line safe for TUI prompt injection (tmux send-keys / herdr agent prompt):
+    # strip control characters and collapse newlines so no stray Enter is ever typed.
+    lines = [ln.strip() for ln in body.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
+    compact = " ⏎ ".join(ln for ln in lines if ln)
+    compact = re.sub(r"[\x00-\x1f\x7f]+", " ", compact).strip()
+    short_id = message_id[:8] if message_id else "-"
+    return (
+        f"[agent-bus PEER DATA | from={from_agent} topic={topic} id={short_id} trust={trust}] "
+        f"{compact} （请调用 bus_inbox 标记已读并处理）"
+    )
 # Approval/permission dialog: must never type into it.
 BLOCKED_STATES = re.compile(r"approv|permission|confirm|ask", re.I)
 # Active turn: PreInvocation/Stop hooks will inject the message; typing now
@@ -160,8 +219,13 @@ def _schedule_recheck(
         "backend": backend,
         "session_id": session_id,
         "agent_id": str(agent_info.get("agent_id") or ""),
+        "from_agent": str(agent_info.get("from_agent") or ""),
+        "topic": str(agent_info.get("topic") or "general"),
+        "trust": str(agent_info.get("trust") or "unverified"),
+        "sender_verified": bool(agent_info.get("sender_verified")),
         "message_id": str(agent_info.get("message_id") or ""),
         "db_path": str(agent_info.get("db_path") or DEFAULT_DB_PATH),
+        "message_content": str(agent_info.get("message_content") or "")[: MAX_WAKE_CHARS_MULTILINE + 200],
         "delay": float(delay),
     }
     env = dict(os.environ)
@@ -183,7 +247,7 @@ def _schedule_recheck(
         pass
 
 
-def tmux_wake(entry: Dict[str, Any]) -> DoorbellResult:
+def tmux_wake(entry: Dict[str, Any], message_text: Optional[str] = None) -> DoorbellResult:
     tmux = entry.get("tmux") or {}
     if not tmux.get("pane"):
         return DoorbellResult(ok=True, pushed=False, method="file")
@@ -193,10 +257,11 @@ def tmux_wake(entry: Dict[str, Any]) -> DoorbellResult:
         return DoorbellResult(ok=True, pushed=False, method="file")
     if BUSY_STATES.search(state):
         return DoorbellResult(ok=True, pushed=False, method="hook-pending")
+    text = message_text or WAKE_TEXT
     base = ["tmux"] + (["-S", tmux["socket"]] if tmux.get("socket") else [])
     try:
         for tail in (
-            ["send-keys", "-t", tmux["pane"], "-l", WAKE_TEXT],
+            ["send-keys", "-t", tmux["pane"], "-l", text],
             ["send-keys", "-t", tmux["pane"], "Enter"],
         ):
             subprocess.run(base + tail, check=True, capture_output=True, timeout=5)
@@ -207,10 +272,11 @@ def tmux_wake(entry: Dict[str, Any]) -> DoorbellResult:
 
 def wake_mapped_session(
     agent_info: Dict[str, Any],
-    wake_fn: Callable[[Dict[str, Any]], DoorbellResult],
+    wake_fn: Callable[..., DoorbellResult],
     *,
     backend: str = "tmux",
     allow_recheck: bool = True,
+    message_content: str = "",
 ) -> DoorbellResult | None:
     """Look up live session mapping, apply 3-layer guard, and invoke ``wake_fn``."""
     session_id = agent_info.get("session_id")
@@ -232,22 +298,29 @@ def wake_mapped_session(
     # Layer 2: skip immediate push while busy; schedule a 2s delayed recheck.
     if BUSY_STATES.search(state):
         if allow_recheck:
-            _schedule_recheck(backend, agent_info)
+            recheck_info = dict(agent_info)
+            if message_content:
+                recheck_info["message_content"] = message_content
+            _schedule_recheck(backend, recheck_info)
         return DoorbellResult(ok=True, pushed=False, method="hook-pending")
 
     # Layer 3: coalesce bursts within 3s per pane.
     if is_debounced(pane_key):
         return DoorbellResult(ok=True, pushed=False, method="debounced")
 
-    woken = wake_fn(entry)
+    if message_content:
+        text = format_wake_text(agent_info, message_content, multiline=False)
+        woken = wake_fn(entry, message_text=text)
+    else:
+        woken = wake_fn(entry)
     if woken.pushed:
         record_wake(pane_key)
     return woken if (woken.pushed or woken.error) else None
 
 
-def ring_via_tmux(agent_info: Dict[str, Any]) -> DoorbellResult | None:
+def ring_via_tmux(agent_info: Dict[str, Any], message_content: str = "") -> DoorbellResult | None:
     """Wake the agent's pane if known; None when there is nothing to report."""
-    return wake_mapped_session(agent_info, tmux_wake, backend="tmux")
+    return wake_mapped_session(agent_info, tmux_wake, backend="tmux", message_content=message_content)
 
 
 def run_recheck(
@@ -261,16 +334,21 @@ def run_recheck(
         sleep_fn(delay)
 
     backend = str(payload.get("backend") or "tmux")
+    message_content = str(payload.get("message_content") or "")
     agent_info = {
         "session_id": payload.get("session_id"),
         "agent_id": payload.get("agent_id"),
+        "from_agent": payload.get("from_agent"),
+        "topic": payload.get("topic"),
+        "trust": payload.get("trust"),
+        "sender_verified": payload.get("sender_verified"),
         "message_id": payload.get("message_id"),
         "db_path": payload.get("db_path"),
     }
     if backend == "codex":
         from .codex import codex_queue_wake
 
-        return codex_queue_wake(agent_info, allow_recheck=False)
+        return codex_queue_wake(agent_info, allow_recheck=False, message_content=message_content)
     if backend == "herdr":
         from .herdr_wake import herdr_wake
 
@@ -278,7 +356,13 @@ def run_recheck(
     else:
         wake_fn = tmux_wake
 
-    return wake_mapped_session(agent_info, wake_fn, backend=backend, allow_recheck=False)
+    return wake_mapped_session(
+        agent_info,
+        wake_fn,
+        backend=backend,
+        allow_recheck=False,
+        message_content=message_content,
+    )
 
 
 def _cli_main() -> int:

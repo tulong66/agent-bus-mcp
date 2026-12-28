@@ -250,7 +250,7 @@ def _detect_harness() -> str:
         return "antigravity"
     if os.environ.get("DSH_HOME"):
         return "dsh"
-    if os.environ.get("CODEX_HOME"):
+    if os.environ.get("CODEX_THREAD_ID") or os.environ.get("CODEX_HOME"):
         return "codex"
     if os.environ.get("CURSOR_SESSION_ID"):
         return "cursor"
@@ -266,7 +266,11 @@ def _default_session_id(harness: str) -> str:
     if harness == "dsh":
         return os.environ.get("DSH_SESSION_ID") or "dsh-%x" % os.getpid()
     if harness == "codex":
-        return os.environ.get("CODEX_SESSION_ID") or "codex-%x" % os.getpid()
+        return (
+            os.environ.get("CODEX_THREAD_ID")
+            or os.environ.get("CODEX_SESSION_ID")
+            or "codex-%x" % os.getpid()
+        )
     if harness == "cursor":
         return os.environ.get("CURSOR_SESSION_ID") or "cursor-%x" % os.getpid()
     return "generic-%x" % os.getpid()

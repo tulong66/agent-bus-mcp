@@ -21,6 +21,7 @@ from .tmux_wake import (
     BUSY_STATES,
     WAKE_TEXT,
     _schedule_recheck,
+    format_wake_text,
     has_unread_message,
     is_debounced,
     record_wake,
@@ -28,7 +29,10 @@ from .tmux_wake import (
 
 
 def codex_queue_wake(
-    agent_info: Dict[str, Any], *, allow_recheck: bool = True
+    agent_info: Dict[str, Any],
+    *,
+    allow_recheck: bool = True,
+    message_content: str = "",
 ) -> DoorbellResult:
     """Apply the 3-layer empty-wakeup guard and wake a Codex thread via ``codex queue``."""
     session_id = str(agent_info.get("session_id") or "").strip()
@@ -47,7 +51,10 @@ def codex_queue_wake(
         return DoorbellResult(ok=True, pushed=False, method="file")
     if BUSY_STATES.search(state):
         if allow_recheck:
-            _schedule_recheck("codex", agent_info)
+            recheck_info = dict(agent_info)
+            if message_content:
+                recheck_info["message_content"] = message_content
+            _schedule_recheck("codex", recheck_info)
         return DoorbellResult(ok=True, pushed=False, method="hook-pending")
 
     # Layer 3: coalesce bursts within 3s per thread.
@@ -55,9 +62,10 @@ def codex_queue_wake(
     if is_debounced(pane_key):
         return DoorbellResult(ok=True, pushed=False, method="debounced")
 
+    text = format_wake_text(agent_info, message_content, multiline=True) if message_content else WAKE_TEXT
     try:
         subprocess.run(
-            [exe, "queue", "--resume", "--thread", session_id, "--message", WAKE_TEXT],
+            [exe, "queue", "--resume", "--thread", session_id, "--message", text],
             check=True,
             capture_output=True,
             timeout=15,
@@ -73,4 +81,4 @@ class CodexDoorbell(FileTouchDoorbell):
         base = super().ring(agent_info, message_content)
         if not base.ok:
             return DoorbellResult(ok=base.ok, pushed=False, method="file", error=base.error)
-        return codex_queue_wake(agent_info, allow_recheck=True)
+        return codex_queue_wake(agent_info, allow_recheck=True, message_content=message_content)

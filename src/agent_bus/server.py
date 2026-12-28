@@ -175,7 +175,9 @@ class MCPServer:
             )
         if harness == "codex":
             return (
-                procmap.lookup(("codex",))
+                # Multiple Codex threads share a daemon PID. The caller knows its thread.
+                os.environ.get("CODEX_THREAD_ID")
+                or procmap.lookup(("codex",))
                 or os.environ.get("CODEX_SESSION_ID")
                 or "codex-%x" % os.getpid()
             )
@@ -185,6 +187,8 @@ class MCPServer:
 
     def _sync_session(self) -> None:
         """Antigravity: adopt the real conversation id once hook/status line recorded it."""
+        if self.current_framework == "codex" and os.environ.get("CODEX_THREAD_ID"):
+            return
         names = procmap.NAMES.get(self.current_framework)
         if not names:
             return
@@ -214,6 +218,7 @@ class MCPServer:
                 harness = "antigravity"
             elif (
                 "CODEX_HOME" in os.environ
+                or os.environ.get("CODEX_THREAD_ID")
                 or "CODEX_SESSION_ID" in os.environ
                 or procmap.harness_pid(("codex",)) is not None
             ):

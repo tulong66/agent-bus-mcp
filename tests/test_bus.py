@@ -1479,3 +1479,106 @@ def test_codex_cache_hit_rates_overall_and_recent():
     assert round(overall) == 85 and round(recent) == 80
     assert cs._cache_rates("t", snap(1700, 300))[1] == recent  # unchanged poll keeps the last value
     assert cs._cache_rates("t", {}) is None
+
+
+def test_codex_thread_isolated_from_shared_daemon(temp_db, clean_env, monkeypatch):
+    from agent_bus import cli, procmap
+
+    monkeypatch.setenv("CODEX_THREAD_ID", "thread-a")
+    monkeypatch.setattr(procmap, "harness_pid", lambda names: None)
+    monkeypatch.setattr(procmap, "lookup", lambda names: "thread-b")
+    temp_db.set_claim("thread-a", "lead")
+    temp_db.set_claim("thread-b", "reviewer")
+    assert cli._detect_harness() == "codex"
+    assert cli._default_session_id("codex") == "thread-a"
+    server = MCPServer(db=temp_db)
+    result = server.handle_tool_call("bus_whoami", {})
+    assert result["session_id"] == "thread-a"
+    assert result["agent_id"] == "lead"
+    monkeypatch.setenv("CODEX_THREAD_ID", "thread-b")
+    assert MCPServer(db=temp_db).current_agent_id == "reviewer"
+
+
+def test_codex_falls_back_to_process_without_thread(temp_db, clean_env, monkeypatch):
+    from agent_bus import procmap
+
+    monkeypatch.setenv("CODEX_HOME", "/tmp")
+    monkeypatch.setattr(procmap, "harness_pid", lambda names: None)
+    monkeypatch.setattr(procmap, "lookup", lambda names: "mapped-thread")
+    assert MCPServer(db=temp_db).current_session_id == "mapped-thread"
+
+
+def test_visible_peer_message_in_codex_and_antigravity_wakeups(tmp_path, monkeypatch):
+    from agent_bus import procmap
+    from agent_bus.db import Database
+    from agent_bus.doorbells import antigravity as ag_mod
+    from agent_bus.doorbells import codex as cx_mod
+    from agent_bus.doorbells import herdr_wake as hw
+    from agent_bus.doorbells import tmux_wake as tw
+
+    monkeypatch.setattr(tw, "WAKE_DEBOUNCE_DIR", tmp_path / "debounce")
+    db = Database(db_path=str(tmp_path / "bus.db"))
+    db.register_agent("quant-professor", framework="codex", doorbell_type="codex")
+    db.register_agent("ops", framework="antigravity", doorbell_type="antigravity")
+    m_cx = db.send_message("ops", "quant-professor", "第一行内容\n第二行内容", topic="sync")
+    m_ag = db.send_message("quant-researcher", "ops", "阻塞项1\n阻塞项2\r\n阻塞项3", topic="b1-check")
+
+    # 1. Codex receives multiline fenced peer message via codex queue --message.
+    codex_calls = []
+    monkeypatch.setattr(cx_mod.shutil, "which", lambda name: "/usr/local/bin/codex")
+    monkeypatch.setattr(cx_mod.subprocess, "run", lambda cmd, **kw: codex_calls.append(cmd))
+    monkeypatch.setattr(procmap, "find_by_session", lambda sid: {"state": "idle"})
+
+    res_cx = cx_mod.CodexDoorbell().ring(
+        {
+            "agent_id": "quant-professor",
+            "from_agent": "ops",
+            "topic": "sync",
+            "trust": "verified",
+            "sender_verified": True,
+            "message_id": m_cx["message_id"],
+            "db_path": str(tmp_path / "bus.db"),
+            "session_id": "thr-1",
+            "doorbell_target": str(tmp_path / "cx.bell"),
+        },
+        "第一行内容\n第二行内容",
+    )
+    assert res_cx.pushed and res_cx.method == "codex-queue"
+    assert len(codex_calls) == 1
+    msg_arg = codex_calls[0][codex_calls[0].index("--message") + 1]
+    assert "===== BEGIN AGENT-BUS PEER MESSAGE =====" in msg_arg
+    assert "from: ops" in msg_arg and "topic: sync" in msg_arg
+    assert "第一行内容\n第二行内容" in msg_arg
+
+    # 2. Antigravity via Herdr receives single-line safe visible peer message (no raw newlines).
+    herdr_calls = []
+    monkeypatch.setattr(hw, "_herdr_bin", lambda: "/usr/local/bin/herdr")
+    monkeypatch.setattr(hw.subprocess, "run", lambda cmd, **kw: herdr_calls.append(cmd))
+    monkeypatch.setattr(
+        procmap,
+        "find_by_session",
+        lambda sid: {"herdr": {"pane": "w2:p1"}, "state": "idle"},
+    )
+    res_ag = ag_mod.AntigravityDoorbell().ring(
+        {
+            "agent_id": "ops",
+            "from_agent": "quant-researcher",
+            "topic": "b1-check",
+            "trust": "verified",
+            "sender_verified": True,
+            "message_id": m_ag["message_id"],
+            "db_path": str(tmp_path / "bus.db"),
+            "session_id": "sess-ag",
+            "doorbell_target": str(tmp_path / "ag.bell"),
+        },
+        "阻塞项1\n阻塞项2\r\n阻塞项3",
+    )
+    assert res_ag.pushed and res_ag.method == "herdr"
+    prompt_arg = herdr_calls[0][-1]
+    assert "\n" not in prompt_arg and "\r" not in prompt_arg
+    assert "from=quant-researcher" in prompt_arg and "topic=b1-check" in prompt_arg
+    assert "阻塞项1 ⏎ 阻塞项2 ⏎ 阻塞项3" in prompt_arg
+
+    # 3. Long message truncates cleanly.
+    long_text = tw.format_wake_text({"from_agent": "a", "agent_id": "b"}, "x" * 2000, multiline=False, max_chars=50)
+    assert "已截断" in long_text and "\n" not in long_text

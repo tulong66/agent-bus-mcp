@@ -25,7 +25,10 @@ class AntigravityDoorbell(FileTouchDoorbell):
         base = super().ring(agent_info, message_content)
 
         if base.ok:
-            woken = ring_via_herdr(agent_info) or ring_via_tmux(agent_info)
+            woken = (
+                ring_via_herdr(agent_info, message_content=message_content)
+                or ring_via_tmux(agent_info, message_content=message_content)
+            )
             if woken:
                 return woken
 

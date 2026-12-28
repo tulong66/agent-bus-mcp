@@ -19,8 +19,8 @@ def _herdr_bin() -> Optional[str]:
     return str(fallback) if fallback.is_file() else None
 
 
-def herdr_wake(entry: Dict[str, Any]) -> DoorbellResult:
-    """Inject a one-line wakeup prompt into the target Herdr pane."""
+def herdr_wake(entry: Dict[str, Any], message_text: Optional[str] = None) -> DoorbellResult:
+    """Inject a wakeup prompt into the target Herdr pane."""
     herdr = entry.get("herdr") or {}
     pane = str(herdr.get("pane") or "").strip()
     if not pane:
@@ -46,7 +46,7 @@ def herdr_wake(entry: Dict[str, Any]) -> DoorbellResult:
     session = str(herdr.get("session") or "").strip()
     if session:
         cmd.extend(["--session", session])
-    cmd.extend(["agent", "prompt", pane, WAKE_TEXT])
+    cmd.extend(["agent", "prompt", pane, message_text or WAKE_TEXT])
 
     try:
         subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=10)
@@ -68,6 +68,6 @@ def herdr_wake(entry: Dict[str, Any]) -> DoorbellResult:
         )
 
 
-def ring_via_herdr(agent_info: Dict[str, Any]) -> DoorbellResult | None:
+def ring_via_herdr(agent_info: Dict[str, Any], message_content: str = "") -> DoorbellResult | None:
     """Wake the agent's Herdr pane if known; None when there is nothing to report."""
-    return wake_mapped_session(agent_info, herdr_wake, backend="herdr")
+    return wake_mapped_session(agent_info, herdr_wake, backend="herdr", message_content=message_content)

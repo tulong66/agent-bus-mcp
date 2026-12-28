@@ -53,6 +53,16 @@ def _refresh_git_branch(cwd: str) -> None:
         _BRANCH_INFLIGHT.discard(cwd)
 
 
+def _display_path(cwd: str) -> str:
+    """Full working directory with the home prefix shortened to '~'."""
+    home = str(Path.home())
+    if cwd == home:
+        return "~"
+    if cwd.startswith(home + "/"):
+        return "~" + cwd[len(home):]
+    return cwd
+
+
 def _git_branch(cwd: str) -> str:
     """'branch' or 'branch ●' when dirty; non-blocking refresh so statusline never times out."""
     now = time.monotonic()
@@ -145,7 +155,7 @@ def build(state: Dict[str, Any], identity_text: str, identity_ok: bool) -> Dict[
 
     cwd = (thread.get("workspace") or {}).get("cwd") or ""
     if cwd:
-        segs.append(_seg("📁 " + (Path(cwd).name or cwd), "status-path"))
+        segs.append(_seg("📁 " + _display_path(cwd), "status-path"))
         branch = _git_branch(cwd)
         if branch:
             segs.append(_seg("🌿 " + branch, "status-branch"))
